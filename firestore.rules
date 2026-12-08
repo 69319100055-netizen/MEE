@@ -1,0 +1,299 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // 1. GLOBAL SAFETY NET (Default Deny)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 2. REUSABLE PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == '69319100055@intrachai.ac.th' && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isStoreStaff() {
+      return isAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.storeId == 'main-store'
+      );
+    }
+
+    function storeExistsOrCreating(storeId) {
+      return storeId == 'main-store' && (
+        exists(/databases/$(database)/documents/stores/main-store) ||
+        existsAfter(/databases/$(database)/documents/stores/main-store)
+      );
+    }
+
+    // =========================================================================
+    // 3. ENTITY VALIDATION BLUEPRINTS
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'status', 'storeId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'status', 'storeId', 'createdAt', 'updatedAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.role in ['admin', 'staff'] &&
+        data.status in ['active', 'suspended'] &&
+        data.storeId == 'main-store' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.email == request.auth.token.email &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidStoreConfig(data, storeId) {
+      return data.keys().hasAll(['storeId', 'name', 'seededDemo', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['storeId', 'name', 'seededDemo', 'createdAt', 'updatedAt']) &&
+        storeId == 'main-store' &&
+        data.storeId == 'main-store' &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.seededDemo is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll([
+          'productId', 'storeId', 'sku', 'barcode', 'name', 'category', 'unit',
+          'location', 'supplier', 'costPrice', 'sellingPrice', 'stock', 'minStock',
+          'reorderQty', 'createdByUid', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'productId', 'storeId', 'sku', 'barcode', 'name', 'category', 'unit',
+          'location', 'supplier', 'costPrice', 'sellingPrice', 'stock', 'minStock',
+          'reorderQty', 'createdByUid', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.productId == productId &&
+        isValidId(data.productId) &&
+        data.storeId == 'main-store' &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40 && data.sku.matches('^[a-zA-Z0-9\\-_]+$') &&
+        data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 64 && data.barcode.matches('^[a-zA-Z0-9\\-_]+$') &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30 &&
+        data.location is string && data.location.size() <= 60 &&
+        data.supplier is string && data.supplier.size() <= 100 &&
+        (data.costPrice is int || data.costPrice is float) && data.costPrice >= 0 &&
+        (data.sellingPrice is int || data.sellingPrice is float) && data.sellingPrice >= 0 &&
+        data.stock is int && data.stock >= 0 &&
+        data.minStock is int && data.minStock >= 0 &&
+        data.reorderQty is int && data.reorderQty >= 0 &&
+        isValidId(data.createdByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMovement(data, movementId) {
+      return data.keys().hasAll([
+          'movementId', 'storeId', 'productId', 'productName', 'sku', 'barcode',
+          'type', 'qtyChange', 'previousStock', 'newStock', 'unit', 'reason', 'note',
+          'performedByUid', 'performedByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'movementId', 'storeId', 'productId', 'productName', 'sku', 'barcode',
+          'type', 'qtyChange', 'previousStock', 'newStock', 'unit', 'reason', 'note',
+          'performedByUid', 'performedByName', 'createdAt'
+        ]) &&
+        data.movementId == movementId &&
+        isValidId(data.movementId) &&
+        data.storeId == 'main-store' &&
+        isValidId(data.productId) &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 160 &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40 && data.sku.matches('^[a-zA-Z0-9\\-_]+$') &&
+        data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 64 && data.barcode.matches('^[a-zA-Z0-9\\-_]+$') &&
+        data.type in ['IN', 'OUT', 'ADJUST'] &&
+        data.qtyChange is int && data.qtyChange != 0 &&
+        data.previousStock is int && data.previousStock >= 0 &&
+        data.newStock is int && data.newStock >= 0 &&
+        data.previousStock + data.qtyChange == data.newStock &&
+        (
+          (data.type == 'IN' && data.qtyChange > 0) ||
+          (data.type == 'OUT' && data.qtyChange < 0) ||
+          (data.type == 'ADJUST')
+        ) &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 80 &&
+        data.note is string && data.note.size() <= 240 &&
+        data.performedByUid == request.auth.uid &&
+        isValidId(data.performedByUid) &&
+        data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 100 &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // 4. COLLECTION MATCH BLOCKS
+    // =========================================================================
+
+    // Admin registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Store staff operational profiles (no PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isStoreStaff());
+      allow list: if isStoreStaff() && resource.data.storeId == 'main-store';
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwner(userId) && incoming().role == 'staff' && incoming().status == 'active') ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().storeId == existing().storeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Isolated private user PII (email)
+    match /userPrivate/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserPrivate(incoming(), userId) &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // Store configuration document
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && storeId == 'main-store' && isStoreStaff();
+      allow list: if isStoreStaff() && resource.data.storeId == 'main-store';
+
+      allow create: if isStoreStaff() &&
+        isValidId(storeId) &&
+        isValidStoreConfig(incoming(), storeId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isStoreStaff() &&
+        isValidId(storeId) &&
+        isValidStoreConfig(incoming(), storeId) &&
+        incoming().storeId == existing().storeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'seededDemo', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // Master product catalog
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isStoreStaff();
+      allow list: if isStoreStaff() && resource.data.storeId == 'main-store';
+
+      allow create: if isStoreStaff() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        storeExistsOrCreating(incoming().storeId);
+
+      allow update: if isStoreStaff() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().productId == existing().productId &&
+        incoming().storeId == existing().storeId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            incoming().stock == existing().stock &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sku', 'barcode', 'name', 'category', 'unit', 'location', 'supplier',
+              'costPrice', 'sellingPrice', 'minStock', 'reorderQty',
+              'updatedByUid', 'updatedByName', 'updatedAt'
+            ])
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stock', 'updatedByUid', 'updatedByName', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // Immutable stock movement audit log
+    match /movements/{movementId} {
+      allow get: if isValidId(movementId) && isStoreStaff();
+      allow list: if isStoreStaff() && resource.data.storeId == 'main-store';
+
+      allow create: if isStoreStaff() &&
+        isValidId(movementId) &&
+        isValidMovement(incoming(), movementId) &&
+        incoming().createdAt == request.time &&
+        storeExistsOrCreating(incoming().storeId) &&
+        existsAfter(/databases/$(database)/documents/products/$(incoming().productId)) &&
+        getAfter(/databases/$(database)/documents/products/$(incoming().productId)).data.stock == incoming().newStock &&
+        getAfter(/databases/$(database)/documents/products/$(incoming().productId)).data.updatedAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}
